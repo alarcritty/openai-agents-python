@@ -37,6 +37,9 @@ _TOOL_CALL_TO_OUTPUT_TYPE: dict[str, str] = {
     "local_shell_call": "local_shell_call_output",
     "tool_search_call": "tool_search_output",
 }
+_TOOL_OUTPUT_TO_CALL_TYPE: dict[str, str] = {
+    output_type: call_type for call_type, output_type in _TOOL_CALL_TO_OUTPUT_TYPE.items()
+}
 # These items must retain their original position relative to required follower items.
 _DEDUPE_EARLIEST_ANCHOR_ITEM_TYPES = frozenset(
     {*_TOOL_CALL_TO_OUTPUT_TYPE, "mcp_approval_request", "reasoning"}
@@ -826,6 +829,59 @@ def deduplicate_input_items(items: Sequence[TResponseInputItem]) -> list[TRespon
     return deduplicated
 
 
+def _occurrence_dedupe_keys(items: Sequence[TResponseInputItem]) -> list[str | None]:
+    """Return dedupe keys that keep separate invocations sharing one call ID apart."""
+    keys: list[str | None] = []
+    tool_items: list[tuple[int, tuple[str, str], bool, Any]] = []
+    call_counts: dict[tuple[str, str], int] = {}
+    last_output_index: dict[tuple[str, str], int] = {}
+    for index, item in enumerate(items):
+        dedupe_key = _dedupe_key(item)
+        keys.append(dedupe_key)
+        if dedupe_key is None or not dedupe_key.startswith("call_id:"):
+            continue
+        payload = cast(dict[str, Any], item if type(item) is dict else _coerce_to_dict(item))
+        item_type = payload.get("type")
+        is_call = item_type in _TOOL_CALL_TO_OUTPUT_TYPE
+        call_type = item_type if is_call else _TOOL_OUTPUT_TO_CALL_TYPE.get(cast(str, item_type))
+        if call_type is None:
+            continue
+        pair_key = (cast(str, call_type), cast(str, payload["call_id"]))
+        if is_call:
+            call_counts[pair_key] = call_counts.get(pair_key, 0) + 1
+        else:
+            last_output_index[pair_key] = index
+        tool_items.append((index, pair_key, is_call, payload.get("id")))
+
+    if all(count < 2 for count in call_counts.values()):
+        return keys
+
+    occurrences: dict[tuple[str, str], tuple[int, bool, Any]] = {}
+    for index, pair_key, is_call, item_id in tool_items:
+        state = occurrences.get(pair_key)
+        if state is None:
+            if is_call:
+                occurrences[pair_key] = (0, False, item_id)
+            continue
+        occurrence, completed, call_item_id = state
+        if not is_call:
+            completed = True
+        else:
+            is_same_item = (
+                isinstance(item_id, str)
+                and item_id != FAKE_RESPONSES_ID
+                and item_id == call_item_id
+            )
+            if completed and not is_same_item and last_output_index.get(pair_key, -1) > index:
+                occurrence += 1
+                completed = False
+            call_item_id = item_id
+        occurrences[pair_key] = (occurrence, completed, call_item_id)
+        if occurrence:
+            keys[index] = f"occurrence:{occurrence}:{keys[index]}"
+    return keys
+
+
 def deduplicate_input_items_preferring_latest(
     items: Sequence[TResponseInputItem],
 ) -> list[TResponseInputItem]:
@@ -835,10 +891,11 @@ def deduplicate_input_items_preferring_latest(
     followers. Other identified items stay at their latest position so replacing a stale value
     does not move the replacement earlier in the conversation.
     """
+    dedupe_keys = _occurrence_dedupe_keys(items)
     latest_by_key: dict[str, TResponseInputItem] = {}
     anchor_index_by_key: dict[str, int] = {}
     for index, item in enumerate(items):
-        dedupe_key = _dedupe_key(item)
+        dedupe_key = dedupe_keys[index]
         if dedupe_key is None:
             continue
 
@@ -853,7 +910,7 @@ def deduplicate_input_items_preferring_latest(
 
     deduplicated: list[TResponseInputItem] = []
     for index, item in enumerate(items):
-        dedupe_key = _dedupe_key(item)
+        dedupe_key = dedupe_keys[index]
         if dedupe_key is None:
             deduplicated.append(item)
         elif anchor_index_by_key[dedupe_key] == index:

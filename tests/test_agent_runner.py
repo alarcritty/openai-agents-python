@@ -4626,6 +4626,66 @@ async def test_save_result_to_session_keeps_tool_call_before_its_output():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("cities", [["Rome", "Oslo", "Paris"], ["Rome", "Rome", "Rome"]])
+async def test_session_history_keeps_invocations_that_reuse_a_call_id(
+    streamed: bool, cities: list[str]
+) -> None:
+    outputs: list[str] = []
+
+    @function_tool
+    def weather(city: str) -> str:
+        outputs.append(f"{city} report {len(outputs) + 1}")
+        return outputs[-1]
+
+    steps: list[ModelStep] = []
+    for city in cities:
+        steps.append(
+            [
+                ResponseFunctionToolCall(
+                    id=FAKE_RESPONSES_ID,
+                    call_id="call_0",
+                    type="function_call",
+                    name="weather",
+                    arguments=json.dumps({"city": city}),
+                )
+            ]
+        )
+        steps.append([get_text_message("ok")])
+    steps.append([get_text_message("summary")])
+    model = ScriptedModel(steps)
+    agent = Agent(name="test", model=model, tools=[weather])
+    session = SimpleListSession()
+
+    for user_input in [*(f"weather {index}?" for index in range(len(cities))), "summarize"]:
+        if streamed:
+            result = Runner.run_streamed(agent, user_input, session=session)
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(agent, user_input, session=session)
+
+    last_call = model.last_call
+    assert last_call is not None
+    sent = [
+        (
+            item.get("role") or item["type"],
+            item.get("content") or item.get("arguments") or item.get("output"),
+        )
+        for item in cast(list[dict[str, Any]], last_call.input)
+        if item.get("role") == "user" or item.get("type") != "message"
+    ]
+    expected: list[tuple[str, str]] = []
+    for index, city in enumerate(cities):
+        expected.append(("user", f"weather {index}?"))
+        expected.append(("function_call", json.dumps({"city": city})))
+        expected.append(("function_call_output", f"{city} report {index + 1}"))
+    expected.append(("user", "summarize"))
+    assert sent == expected
+    model.assert_complete()
+
+
+@pytest.mark.asyncio
 async def test_save_result_to_session_keeps_latest_output_after_its_call():
     session = SimpleListSession()
     old_output = cast(

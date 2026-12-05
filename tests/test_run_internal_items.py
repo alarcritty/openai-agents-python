@@ -1100,6 +1100,97 @@ def test_deduplicate_input_items_preferring_latest_keeps_output_after_matching_c
     assert cast(dict[str, Any], deduplicated[1])["output"] == "new"
 
 
+def _function_call_item(arguments: str, item_id: str | None = None) -> TResponseInputItem:
+    item = {"type": "function_call", "call_id": "call_0", "name": "tool", "arguments": arguments}
+    if item_id is not None:
+        item["id"] = item_id
+    return cast(TResponseInputItem, item)
+
+
+def _function_output_item(output: str) -> TResponseInputItem:
+    return cast(
+        TResponseInputItem,
+        {"type": "function_call_output", "call_id": "call_0", "output": output},
+    )
+
+
+@pytest.mark.parametrize("later_arguments", ['{"city":"Oslo"}', '{"city":"Rome"}'])
+def test_deduplicate_input_items_preferring_latest_keeps_reused_call_id_invocations(
+    later_arguments: str,
+) -> None:
+    items = [
+        cast(TResponseInputItem, {"role": "user", "content": "first"}),
+        _function_call_item('{"city":"Rome"}'),
+        _function_output_item("sunny"),
+        cast(TResponseInputItem, {"role": "user", "content": "second"}),
+        _function_call_item(later_arguments),
+        _function_output_item("snow"),
+        cast(TResponseInputItem, {"role": "user", "content": "third"}),
+        _function_call_item(later_arguments),
+        _function_output_item("rain"),
+    ]
+
+    assert run_items.deduplicate_input_items_preferring_latest(items) == items
+
+
+def test_deduplicate_input_items_preferring_latest_collapses_replay_with_same_item_id() -> None:
+    call = _function_call_item('{"city":"Rome"}', item_id="fc_1")
+    output = _function_output_item("sunny")
+    replayed_call = _function_call_item('{"city":"Rome"}', item_id="fc_1")
+    latest_output = _function_output_item("rain")
+
+    deduplicated = run_items.deduplicate_input_items_preferring_latest(
+        [call, output, replayed_call, latest_output]
+    )
+
+    assert len(deduplicated) == 2
+    assert deduplicated[0] is replayed_call
+    assert deduplicated[1] is latest_output
+
+
+def test_deduplicate_input_items_preferring_latest_collapses_replay_after_reused_call_id() -> None:
+    first_call = _function_call_item('{"city":"Rome"}')
+    first_output = _function_output_item("sunny")
+    second_call = _function_call_item('{"city":"Rome"}')
+    second_output = _function_output_item("snow")
+    replayed_call = _function_call_item('{"city":"Rome"}')
+
+    deduplicated = run_items.deduplicate_input_items_preferring_latest(
+        [first_call, first_output, second_call, second_output, replayed_call]
+    )
+
+    assert len(deduplicated) == 4
+    assert deduplicated[0] is first_call
+    assert deduplicated[2] is replayed_call
+    assert [deduplicated[1], deduplicated[3]] == [first_output, second_output]
+
+
+def test_deduplicate_input_items_preferring_latest_drops_stale_output_before_reused_call_id() -> (
+    None
+):
+    stale_output = _function_output_item("stale")
+    items = [
+        _function_call_item('{"city":"Rome"}'),
+        _function_output_item("sunny"),
+        _function_call_item('{"city":"Rome"}'),
+        _function_output_item("snow"),
+    ]
+
+    assert run_items.deduplicate_input_items_preferring_latest([stale_output, *items]) == items
+
+
+def test_deduplicate_input_items_preferring_latest_collapses_changed_call_before_output() -> None:
+    stale_call = _function_call_item('{"city":"Rome"}')
+    latest_call = _function_call_item('{"city":"Oslo"}')
+    output = _function_output_item("snow")
+
+    deduplicated = run_items.deduplicate_input_items_preferring_latest(
+        [stale_call, latest_call, output]
+    )
+
+    assert deduplicated == [latest_call, output]
+
+
 def test_deduplicate_input_items_preferring_latest_keeps_reasoning_before_follower() -> None:
     old_reasoning = cast(
         TResponseInputItem,
@@ -1196,7 +1287,13 @@ def test_deduplicate_input_items_preferring_latest_leaves_unique_items_untouched
 def test_latest_deduplication_keeps_mixed_message_and_tool_order() -> None:
     user = {"role": "user", "content": "before"}
     followup = {"role": "user", "content": "after"}
-    call = {"type": "function_call", "call_id": "c", "name": "lookup", "arguments": "{}"}
+    call = {
+        "type": "function_call",
+        "id": "fc",
+        "call_id": "c",
+        "name": "lookup",
+        "arguments": "{}",
+    }
     latest_call = {**call, "arguments": '{"x":1}'}
     reasoning = {"type": "reasoning", "id": "r", "summary": []}
     latest_reasoning = {**reasoning, "summary": [{"type": "summary_text", "text": "latest"}]}
@@ -1208,3 +1305,19 @@ def test_latest_deduplication_keeps_mixed_message_and_tool_order() -> None:
     assert len(result) == len(expected)
     assert all(actual is wanted for actual, wanted in zip(result, expected, strict=True))
     assert items[1] is call and call["arguments"] == "{}"
+
+
+def test_latest_deduplication_keeps_reused_call_id_in_mixed_message_and_tool_order() -> None:
+    user = {"role": "user", "content": "before"}
+    followup = {"role": "user", "content": "after"}
+    call = {"type": "function_call", "call_id": "c", "name": "lookup", "arguments": "{}"}
+    latest_call = {**call, "arguments": '{"x":1}'}
+    reasoning = {"type": "reasoning", "id": "r", "summary": []}
+    latest_reasoning = {**reasoning, "summary": [{"type": "summary_text", "text": "latest"}]}
+    output = {"type": "function_call_output", "call_id": "c", "output": "old"}
+    latest_output = {**output, "output": "new"}
+    items = [user, call, reasoning, output, followup, latest_call, latest_reasoning, latest_output]
+    result = run_items.deduplicate_input_items_preferring_latest(cast(Any, items))
+    expected = [user, call, latest_reasoning, output, followup, latest_call, latest_output]
+    assert len(result) == len(expected)
+    assert all(actual is wanted for actual, wanted in zip(result, expected, strict=True))
