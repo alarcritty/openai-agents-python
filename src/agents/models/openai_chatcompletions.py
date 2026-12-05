@@ -810,6 +810,15 @@ class OpenAIChatCompletionsModel(Model):
         if isinstance(ret, ChatCompletion):
             return ret
 
+        if not stream:
+            # Some OpenAI-compatible providers answer a non-streaming request with an SSE or
+            # other non-JSON body, which the client returns as raw text.
+            raise ModelBehaviorError(
+                "Chat Completions provider returned an unexpected response of type "
+                f"{type(ret).__name__!r} for a non-streaming request; expected a ChatCompletion. "
+                "The provider may have answered with a streamed (SSE) or non-JSON body."
+            )
+
         response = Response(
             id=FAKE_RESPONSES_ID,
             created_at=time.time(),

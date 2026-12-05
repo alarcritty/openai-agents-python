@@ -1608,6 +1608,33 @@ def test_get_client_disables_provider_managed_retries_on_runner_retry() -> None:
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+async def test_run_raises_model_behavior_error_for_sse_body_on_non_streaming_request() -> None:
+    # The real client must parse the HTTP response here: it returns an SSE body for a
+    # non-streaming request as raw text instead of a ChatCompletion.
+    sse_body = (
+        'data: {"id":"x","object":"chat.completion.chunk","created":0,"model":"fake",'
+        '"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200, content=sse_body.encode(), headers={"content-type": "text/event-stream"}
+        )
+
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(
+            name="test", model=OpenAIChatCompletionsModel(model="fake", openai_client=client)
+        )
+        with pytest.raises(ModelBehaviorError, match="non-streaming request"):
+            await Runner.run(agent, "hi")
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_get_response_with_no_message(monkeypatch) -> None:
     """If the model returns no message, get_response should return an empty output."""
     msg = ChatCompletionMessage(role="assistant", content="ignored")
