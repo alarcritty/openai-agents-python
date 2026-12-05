@@ -768,8 +768,10 @@ class LitellmModel(Model):
             return messages
 
         # Collect all tool calls and tool results
-        tool_call_messages = {}  # tool_id -> (index, message)
-        tool_result_messages = {}  # tool_id -> (index, message)
+        tool_call_messages = {}  # (tool_id, occurrence) -> (index, message)
+        tool_result_messages = {}  # (tool_id, occurrence) -> (index, message)
+        tool_call_counts: dict[Any, int] = {}
+        tool_results_by_id: dict[Any, list[tuple[int, Any]]] = {}
         other_messages = []  # (index, message) for non-tool messages
 
         for i, message in enumerate(messages):
@@ -801,7 +803,9 @@ class LitellmModel(Model):
                                         "reasoning_content",
                                     ):
                                         single_tool_msg.pop(shared_field, None)
-                                tool_call_messages[tool_id] = (
+                                occurrence = tool_call_counts.get(tool_id, 0)
+                                tool_call_counts[tool_id] = occurrence + 1
+                                tool_call_messages[(tool_id, occurrence)] = (
                                     i,
                                     cast(ChatCompletionMessageParam, single_tool_msg),
                                 )
@@ -809,22 +813,38 @@ class LitellmModel(Model):
             elif role == "tool":
                 tool_call_id = message.get("tool_call_id")
                 if tool_call_id:
-                    tool_result_messages[tool_call_id] = (i, message)
+                    tool_results_by_id.setdefault(tool_call_id, []).append((i, message))
                 else:
                     other_messages.append((i, message))
             else:
                 other_messages.append((i, message))
 
+        for tool_id, results in tool_results_by_id.items():
+            call_count = tool_call_counts.get(tool_id, 0)
+            if call_count == 1:
+                tool_result_messages[(tool_id, 0)] = results[-1]
+                continue
+            occurrence = -1
+            for result in results:
+                while (
+                    occurrence + 1 < call_count
+                    and tool_call_messages[(tool_id, occurrence + 1)][0] < result[0]
+                ):
+                    occurrence += 1
+                if occurrence >= 0:
+                    tool_result_messages[(tool_id, occurrence)] = result
+
         # First, identify which tool results will be paired to avoid duplicates
         paired_tool_result_indices = set()
-        for tool_id in tool_call_messages:
-            if tool_id in tool_result_messages:
-                tool_result_idx, _ = tool_result_messages[tool_id]
+        for tool_key in tool_call_messages:
+            if tool_key in tool_result_messages:
+                tool_result_idx, _ = tool_result_messages[tool_key]
                 paired_tool_result_indices.add(tool_result_idx)
 
         # Create the fixed message sequence
         fixed_messages: list[ChatCompletionMessageParam] = []
         used_indices = set()
+        emitted_tool_call_counts: dict[Any, int] = {}
 
         # Add messages in their original order, but ensure tool_use → tool_result pairing
         for i, original_message in enumerate(messages):
@@ -845,26 +865,27 @@ class LitellmModel(Model):
                     for tool_call in tool_calls:
                         if isinstance(tool_call, dict):
                             tool_id = tool_call.get("id")
-                            if (
-                                tool_id
-                                and tool_id in tool_call_messages
-                                and tool_id in tool_result_messages
-                            ):
+                            if not tool_id:
+                                continue
+                            occurrence = emitted_tool_call_counts.get(tool_id, 0)
+                            emitted_tool_call_counts[tool_id] = occurrence + 1
+                            tool_key = (tool_id, occurrence)
+                            if tool_key in tool_call_messages and tool_key in tool_result_messages:
                                 # Add tool_use → tool_result pair
-                                _, tool_call_msg = tool_call_messages[tool_id]
-                                tool_result_idx, tool_result_msg = tool_result_messages[tool_id]
+                                _, tool_call_msg = tool_call_messages[tool_key]
+                                tool_result_idx, tool_result_msg = tool_result_messages[tool_key]
 
                                 fixed_messages.append(tool_call_msg)
                                 fixed_messages.append(tool_result_msg)
 
                                 # Mark both as used
-                                used_indices.add(tool_call_messages[tool_id][0])
+                                used_indices.add(tool_call_messages[tool_key][0])
                                 used_indices.add(tool_result_idx)
-                            elif tool_id and tool_id in tool_call_messages:
+                            elif tool_key in tool_call_messages:
                                 # Tool call without result - add just the tool call
-                                _, tool_call_msg = tool_call_messages[tool_id]
+                                _, tool_call_msg = tool_call_messages[tool_key]
                                 fixed_messages.append(tool_call_msg)
-                                used_indices.add(tool_call_messages[tool_id][0])
+                                used_indices.add(tool_call_messages[tool_key][0])
 
                 used_indices.add(i)  # Mark original multi-tool message as used
 

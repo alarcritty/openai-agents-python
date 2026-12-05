@@ -1517,8 +1517,11 @@ class AnyLLMModel(Model):
         if not messages:
             return messages
 
-        tool_call_messages: dict[str, tuple[int, ChatCompletionMessageParam]] = {}
-        tool_result_messages: dict[str, tuple[int, ChatCompletionMessageParam]] = {}
+        tool_call_messages: dict[tuple[str, int], tuple[int, ChatCompletionMessageParam]] = {}
+        tool_result_messages: dict[tuple[str, int], tuple[int, ChatCompletionMessageParam]] = {}
+        tool_call_counts: dict[str, int] = {}
+        tool_results_by_id: dict[str, list[tuple[int, ChatCompletionMessageParam]]] = {}
+        emitted_tool_call_counts: dict[str, int] = {}
         paired_tool_result_indices: set[int] = set()
         fixed_messages: list[ChatCompletionMessageParam] = []
         used_indices: set[int] = set()
@@ -1549,20 +1552,37 @@ class AnyLLMModel(Model):
                                     "reasoning",
                                 ):
                                     single_tool_msg.pop(shared_field, None)
-                            tool_call_messages[str(tool_call["id"])] = (
+                            call_id = str(tool_call["id"])
+                            occurrence = tool_call_counts.get(call_id, 0)
+                            tool_call_counts[call_id] = occurrence + 1
+                            tool_call_messages[(call_id, occurrence)] = (
                                 index,
                                 cast(ChatCompletionMessageParam, single_tool_msg),
                             )
                             split_idx += 1
             elif message_dict.get("role") == "tool" and message_dict.get("tool_call_id"):
-                tool_result_messages[str(message_dict["tool_call_id"])] = (
-                    index,
-                    cast(ChatCompletionMessageParam, message_dict),
+                tool_results_by_id.setdefault(str(message_dict["tool_call_id"]), []).append(
+                    (index, cast(ChatCompletionMessageParam, message_dict))
                 )
 
-        for tool_id in tool_call_messages:
-            if tool_id in tool_result_messages:
-                paired_tool_result_indices.add(tool_result_messages[tool_id][0])
+        for result_call_id, results in tool_results_by_id.items():
+            call_count = tool_call_counts.get(result_call_id, 0)
+            if call_count == 1:
+                tool_result_messages[(result_call_id, 0)] = results[-1]
+                continue
+            occurrence = -1
+            for result in results:
+                while (
+                    occurrence + 1 < call_count
+                    and tool_call_messages[(result_call_id, occurrence + 1)][0] < result[0]
+                ):
+                    occurrence += 1
+                if occurrence >= 0:
+                    tool_result_messages[(result_call_id, occurrence)] = result
+
+        for tool_key in tool_call_messages:
+            if tool_key in tool_result_messages:
+                paired_tool_result_indices.add(tool_result_messages[tool_key][0])
 
         for index, original_message in enumerate(messages):
             if index in used_indices:
@@ -1583,18 +1603,20 @@ class AnyLLMModel(Model):
                         tool_id_value = tool_call.get("id")
                         if not isinstance(tool_id_value, str):
                             continue
-                        tool_id = tool_id_value
-                        if tool_id in tool_call_messages and tool_id in tool_result_messages:
-                            _, tool_call_message = tool_call_messages[tool_id]
-                            tool_result_index, tool_result_message = tool_result_messages[tool_id]
+                        occurrence = emitted_tool_call_counts.get(tool_id_value, 0)
+                        emitted_tool_call_counts[tool_id_value] = occurrence + 1
+                        tool_key = (tool_id_value, occurrence)
+                        if tool_key in tool_call_messages and tool_key in tool_result_messages:
+                            _, tool_call_message = tool_call_messages[tool_key]
+                            tool_result_index, tool_result_message = tool_result_messages[tool_key]
                             fixed_messages.append(tool_call_message)
                             fixed_messages.append(tool_result_message)
-                            used_indices.add(tool_call_messages[tool_id][0])
+                            used_indices.add(tool_call_messages[tool_key][0])
                             used_indices.add(tool_result_index)
-                        elif tool_id in tool_call_messages:
-                            _, tool_call_message = tool_call_messages[tool_id]
+                        elif tool_key in tool_call_messages:
+                            _, tool_call_message = tool_call_messages[tool_key]
                             fixed_messages.append(tool_call_message)
-                            used_indices.add(tool_call_messages[tool_id][0])
+                            used_indices.add(tool_call_messages[tool_key][0])
                 used_indices.add(index)
             elif role == "tool":
                 if index not in paired_tool_result_indices:

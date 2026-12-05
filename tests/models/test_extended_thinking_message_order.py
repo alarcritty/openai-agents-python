@@ -352,3 +352,72 @@ class TestExtendedThinkingMessageOrder:
         assert result[6]["role"] == "tool"  # Orphaned result (preserved)
         assert result[6]["tool_call_id"] == "call_orphan"
         assert result[7]["role"] == "user"  # End
+
+    def test_reused_tool_call_id_keeps_each_call_with_its_own_result(self):
+        """Test that invocations sharing one tool call ID keep their own position and result."""
+        messages: list[ChatCompletionMessageParam] = [
+            {"role": "user", "content": "weather Rome?"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": '{"city": "Rome"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_0", "content": "sunny"},
+            {"role": "user", "content": "weather Oslo?"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": '{"city": "Oslo"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_0", "content": "snow"},
+        ]
+
+        model = LitellmModel("test-model")
+        result = model._fix_tool_message_ordering(messages)
+
+        assert result == messages
+
+    def test_reused_tool_call_id_leaves_earlier_unmatched_result_unpaired(self):
+        """Test that a result with no preceding call is not paired with a later call."""
+        messages: list[ChatCompletionMessageParam] = [
+            {"role": "tool", "tool_call_id": "call_0", "content": "stale"},
+            {"role": "user", "content": "weather Rome?"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": '{"city": "Rome"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_0", "content": "sunny"},
+            {"role": "user", "content": "weather Oslo?"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "call_0",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": '{"city": "Oslo"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_0", "content": "snow"},
+        ]
+
+        model = LitellmModel("test-model")
+
+        assert model._fix_tool_message_ordering(messages) == messages
+        assert model._fix_tool_message_ordering(messages[:4]) == messages[:4]
