@@ -92,6 +92,14 @@ class TTSModelSettings:
     The maximum number of TTS model calls that can run at the same time. Unlimited by default.
     """
 
+    max_buffered_audio_bytes: int | None = None
+    """
+    The amount of synthesized audio that can wait to be read from `StreamedAudioResult.stream()`
+    before the pipeline stops sending new text to the TTS model. Synthesis resumes as the audio is
+    read. Calls that are already running finish, so set `max_concurrent_tts_calls` as well to bound
+    how far the buffer can exceed this value. Unlimited by default.
+    """
+
 
 class TTSModel(abc.ABC):
     """A text-to-speech model that can convert text into audio output."""

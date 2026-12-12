@@ -32,13 +32,23 @@ def _audio_to_base64(audio_data: list[bytes]) -> str:
 
 
 class _SynthesisGate:
-    def __init__(self, max_active: int | None) -> None:
+    def __init__(self, max_active: int | None, max_buffered_bytes: int | None) -> None:
         self._max_active = max_active
+        self._max_buffered_bytes = max_buffered_bytes
         self._active = 0
+        self._buffered_bytes = 0
+        self._opened = False
         self._changed = asyncio.Event()
 
     def _is_full(self) -> bool:
-        return self._max_active is not None and self._active >= self._max_active
+        if self._opened:
+            return False
+        if self._max_active is not None and self._active >= self._max_active:
+            return True
+        return (
+            self._max_buffered_bytes is not None
+            and self._buffered_bytes >= self._max_buffered_bytes
+        )
 
     async def wait(self) -> None:
         while self._is_full():
@@ -50,6 +60,19 @@ class _SynthesisGate:
 
     def synthesis_finished(self) -> None:
         self._active -= 1
+        self._changed.set()
+
+    def audio_buffered(self, audio: npt.NDArray[Any]) -> None:
+        if self._max_buffered_bytes is not None:
+            self._buffered_bytes += audio.nbytes
+
+    def audio_read(self, audio: npt.NDArray[Any]) -> None:
+        if self._max_buffered_bytes is not None:
+            self._buffered_bytes -= audio.nbytes
+            self._changed.set()
+
+    def open(self) -> None:
+        self._opened = True
         self._changed.set()
 
 
@@ -69,9 +92,10 @@ class StreamedAudioResult:
             tts_settings: The TTS settings to use.
             voice_pipeline_config: The voice pipeline config to use.
         """
-        max_calls = tts_settings.max_concurrent_tts_calls
-        if max_calls is not None and max_calls < 1:
-            raise UserError("max_concurrent_tts_calls must be at least 1")
+        for name in ("max_concurrent_tts_calls", "max_buffered_audio_bytes"):
+            limit = getattr(tts_settings, name)
+            if limit is not None and limit < 1:
+                raise UserError(f"{name} must be at least 1")
 
         self.tts_model = tts_model
         self.tts_settings = tts_settings
@@ -83,7 +107,9 @@ class StreamedAudioResult:
         self._text_buffer = ""
         self._turn_text_buffer = ""
         self._queue: asyncio.Queue[VoiceStreamEvent] = asyncio.Queue()
-        self._synthesis_gate = _SynthesisGate(max_calls)
+        self._synthesis_gate = _SynthesisGate(
+            tts_settings.max_concurrent_tts_calls, tts_settings.max_buffered_audio_bytes
+        )
         self._tasks: list[asyncio.Task[Any]] = []
         self._ordered_tasks: deque[asyncio.Queue[VoiceStreamEvent | None]] = (
             deque()
@@ -236,6 +262,7 @@ class StreamedAudioResult:
                                 )
                                 if self.tts_settings.transform_data is not None:
                                     audio_np = self.tts_settings.transform_data(audio_np)
+                                self._synthesis_gate.audio_buffered(audio_np)
                                 await local_queue.put(
                                     VoiceStreamEventAudio(data=audio_np)
                                 )  # Use local queue
@@ -252,6 +279,7 @@ class StreamedAudioResult:
                     audio_np = self._transform_audio_buffer([combined], self.tts_settings.dtype)
                     if self.tts_settings.transform_data is not None:
                         audio_np = self.tts_settings.transform_data(audio_np)
+                    self._synthesis_gate.audio_buffered(audio_np)
                     await local_queue.put(VoiceStreamEventAudio(data=audio_np))  # Use local queue
 
                 if self._voice_pipeline_config.trace_include_sensitive_audio_data:
@@ -460,6 +488,8 @@ class StreamedAudioResult:
         try:
             while True:
                 event = await self._queue.get()
+                if isinstance(event, VoiceStreamEventAudio) and event.data is not None:
+                    self._synthesis_gate.audio_read(event.data)
                 if isinstance(event, VoiceStreamEventError):
                     self._stored_exception = event.error
                     saw_terminal_event = True
@@ -486,6 +516,7 @@ class StreamedAudioResult:
             primary_exception = exc
             raise
         finally:
+            self._synthesis_gate.open()
             consumer_finalization_exception: BaseException | None = None
             producer_exception: BaseException | None = None
             cleanup_exception: BaseException | None = None

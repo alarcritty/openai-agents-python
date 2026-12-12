@@ -2354,8 +2354,9 @@ def _split_immediately(text: str) -> tuple[str, str]:
 
 
 class _GatedTTS(_RecordingTTS):
-    def __init__(self) -> None:
+    def __init__(self, fail_on: str | None = None) -> None:
         super().__init__()
+        self.fail_on = fail_on
         self.active = 0
         self.peak_active = 0
 
@@ -2365,6 +2366,8 @@ class _GatedTTS(_RecordingTTS):
         self.peak_active = max(self.peak_active, self.active)
         try:
             await asyncio.sleep(0)
+            if text == self.fail_on:
+                raise RuntimeError("tts failed")
             yield np.zeros(2, dtype=np.int16).tobytes()
         finally:
             self.active -= 1
@@ -2396,9 +2399,92 @@ async def test_voicepipeline_limits_concurrent_tts_calls() -> None:
     assert events == ["turn_started", *["audio"] * 5, "turn_ended", "session_ended"]
 
 
-@pytest.mark.parametrize("setting", ["max_concurrent_tts_calls"])
+@pytest.mark.parametrize("setting", ["max_concurrent_tts_calls", "max_buffered_audio_bytes"])
 def test_streamed_audio_result_rejects_synthesis_limits_below_one(setting: str) -> None:
     with pytest.raises(UserError, match=setting):
         StreamedAudioResult(
             ZeroPcmTTSModel(), TTSModelSettings(**{setting: 0}), VoicePipelineConfig()
         )
+
+
+_SEGMENT_NBYTES = np.zeros(2, dtype=np.int16).nbytes
+
+
+@pytest.mark.asyncio
+async def test_voicepipeline_audio_budget_waits_for_a_stalled_consumer() -> None:
+    fragments = ["one", "two", "three", "four", "five"]
+    tts_model = _GatedTTS()
+    pipeline = _gated_pipeline(
+        fragments,
+        tts_model,
+        max_buffered_audio_bytes=_SEGMENT_NBYTES,
+        max_concurrent_tts_calls=2,
+    )
+    result = await pipeline.run(AudioInput(buffer=np.zeros(2, dtype=np.int16)))
+
+    events: list[str] = []
+    stream = cast(AsyncGenerator[VoiceStreamEvent, None], result.stream())
+    try:
+        while "audio" not in events:
+            event = await asyncio.wait_for(anext(stream), timeout=5)
+            events.append("audio" if event.type == "voice_stream_event_audio" else "other")
+        for _ in range(50):
+            await asyncio.sleep(0)
+        synthesized_while_stalled = list(tts_model.texts)
+
+        async def drain() -> None:
+            async for event in stream:
+                if event.type == "voice_stream_event_audio":
+                    events.append("audio")
+
+        await asyncio.wait_for(drain(), timeout=5)
+    finally:
+        await asyncio.wait_for(stream.aclose(), timeout=5)
+
+    assert synthesized_while_stalled == ["one", "two"]
+    assert tts_model.texts == fragments
+    assert events.count("audio") == 5
+
+
+@pytest.mark.asyncio
+async def test_voicepipeline_audio_budget_releases_producer_on_early_close() -> None:
+    tts_model = _GatedTTS()
+    pipeline = _gated_pipeline(
+        ["one", "two", "three", "four"],
+        tts_model,
+        max_buffered_audio_bytes=_SEGMENT_NBYTES,
+        max_concurrent_tts_calls=1,
+    )
+    result = await pipeline.run(AudioInput(buffer=np.zeros(2, dtype=np.int16)))
+    assert result.text_generation_task is not None
+
+    stream = cast(AsyncGenerator[VoiceStreamEvent, None], result.stream())
+    try:
+        event = await asyncio.wait_for(anext(stream), timeout=5)
+        while event.type != "voice_stream_event_audio":
+            event = await asyncio.wait_for(anext(stream), timeout=5)
+        producer_was_waiting = not result.text_generation_task.done()
+    finally:
+        await asyncio.wait_for(stream.aclose(), timeout=5)
+
+    assert producer_was_waiting
+    assert result.text_generation_task.done()
+    assert tts_model.texts == ["one"]
+
+
+@pytest.mark.asyncio
+async def test_voicepipeline_audio_budget_releases_producer_on_tts_failure() -> None:
+    tts_model = _GatedTTS(fail_on="two")
+    pipeline = _gated_pipeline(
+        ["one", "two", "three", "four"],
+        tts_model,
+        max_buffered_audio_bytes=_SEGMENT_NBYTES,
+        max_concurrent_tts_calls=1,
+    )
+    result = await pipeline.run(AudioInput(buffer=np.zeros(2, dtype=np.int16)))
+
+    with pytest.raises(RuntimeError, match="tts failed"):
+        await asyncio.wait_for(extract_events(result), timeout=5)
+
+    assert result.text_generation_task is not None
+    assert result.text_generation_task.done()
