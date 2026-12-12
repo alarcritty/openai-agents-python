@@ -31,6 +31,28 @@ def _audio_to_base64(audio_data: list[bytes]) -> str:
     return base64.b64encode(joined_audio_data).decode("utf-8")
 
 
+class _SynthesisGate:
+    def __init__(self, max_active: int | None) -> None:
+        self._max_active = max_active
+        self._active = 0
+        self._changed = asyncio.Event()
+
+    def _is_full(self) -> bool:
+        return self._max_active is not None and self._active >= self._max_active
+
+    async def wait(self) -> None:
+        while self._is_full():
+            self._changed.clear()
+            await self._changed.wait()
+
+    def synthesis_started(self) -> None:
+        self._active += 1
+
+    def synthesis_finished(self) -> None:
+        self._active -= 1
+        self._changed.set()
+
+
 class StreamedAudioResult:
     """The output of a `VoicePipeline`. Streams events and audio data as they're generated."""
 
@@ -47,6 +69,10 @@ class StreamedAudioResult:
             tts_settings: The TTS settings to use.
             voice_pipeline_config: The voice pipeline config to use.
         """
+        max_calls = tts_settings.max_concurrent_tts_calls
+        if max_calls is not None and max_calls < 1:
+            raise UserError("max_concurrent_tts_calls must be at least 1")
+
         self.tts_model = tts_model
         self.tts_settings = tts_settings
         self.total_output_text = ""
@@ -57,6 +83,7 @@ class StreamedAudioResult:
         self._text_buffer = ""
         self._turn_text_buffer = ""
         self._queue: asyncio.Queue[VoiceStreamEvent] = asyncio.Queue()
+        self._synthesis_gate = _SynthesisGate(max_calls)
         self._tasks: list[asyncio.Task[Any]] = []
         self._ordered_tasks: deque[asyncio.Queue[VoiceStreamEvent | None]] = (
             deque()
@@ -106,6 +133,12 @@ class StreamedAudioResult:
         self._ordered_tasks.append(local_queue)
         self._dispatcher_event.set()
 
+    async def _start_audio_segment(self, text: str, finish_turn: bool = False) -> None:
+        await self._synthesis_gate.wait()
+        local_queue: asyncio.Queue[VoiceStreamEvent | None] = asyncio.Queue()
+        self._enqueue_audio_segment(local_queue)
+        self._create_audio_task(text, local_queue, finish_turn)
+
     def _create_audio_task(
         self,
         text: str,
@@ -114,11 +147,13 @@ class StreamedAudioResult:
     ) -> None:
         task = asyncio.create_task(self._stream_audio(text, local_queue, finish_turn))
         self._tasks.append(task)
+        self._synthesis_gate.synthesis_started()
 
         # A task cancelled before its coroutine starts cannot run _stream_audio's body. Complete
         # its queue from the done callback so the ordered dispatcher can always advance.
         def release_queue(_: asyncio.Task[Any]) -> None:
             local_queue.put_nowait(None)
+            self._synthesis_gate.synthesis_finished()
 
         task.add_done_callback(release_queue)
 
@@ -260,21 +295,17 @@ class StreamedAudioResult:
         combined_sentences, self._text_buffer = self.tts_settings.text_splitter(self._text_buffer)
 
         if combined_sentences:
-            local_queue: asyncio.Queue[VoiceStreamEvent | None] = asyncio.Queue()
-            self._enqueue_audio_segment(local_queue)
-            self._create_audio_task(combined_sentences, local_queue)
+            await self._start_audio_segment(combined_sentences)
             if self._dispatcher_task is None:
                 self._dispatcher_task = asyncio.create_task(self._dispatch_audio())
 
     async def _turn_done(self):
         turn_end_queue: asyncio.Queue[VoiceStreamEvent | None] | None = None
         if self._text_buffer:
-            local_queue: asyncio.Queue[VoiceStreamEvent | None] = asyncio.Queue()
-            self._enqueue_audio_segment(local_queue)
-            self._create_audio_task(self._text_buffer, local_queue, finish_turn=True)
+            await self._start_audio_segment(self._text_buffer, finish_turn=True)
             self._text_buffer = ""
         elif self._started_processing_turn:
-            local_queue = asyncio.Queue()
+            local_queue: asyncio.Queue[VoiceStreamEvent | None] = asyncio.Queue()
             self._enqueue_audio_segment(local_queue)
             await local_queue.put(VoiceStreamEventLifecycle(event="turn_ended"))
             turn_end_queue = local_queue

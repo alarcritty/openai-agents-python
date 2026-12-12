@@ -2347,3 +2347,58 @@ async def test_segment_audio_is_retained_only_for_audio_tracing(
         if isinstance(event, VoiceStreamEventAudio) and event.data is not None:
             emitted.append(event.data.tobytes())
     assert emitted == [expected_chunk] * tts_model.chunk_count
+
+
+def _split_immediately(text: str) -> tuple[str, str]:
+    return text, ""
+
+
+class _GatedTTS(_RecordingTTS):
+    def __init__(self) -> None:
+        super().__init__()
+        self.active = 0
+        self.peak_active = 0
+
+    async def run(self, text: str, settings: TTSModelSettings) -> AsyncIterator[bytes]:
+        self.texts.append(text)
+        self.active += 1
+        self.peak_active = max(self.peak_active, self.active)
+        try:
+            await asyncio.sleep(0)
+            yield np.zeros(2, dtype=np.int16).tobytes()
+        finally:
+            self.active -= 1
+
+
+def _gated_pipeline(fragments: list[str], tts_model: _GatedTTS, **limits: int) -> VoicePipeline:
+    config = VoicePipelineConfig(
+        tts_settings=TTSModelSettings(buffer_size=1, text_splitter=_split_immediately, **limits)
+    )
+    return VoicePipeline(
+        workflow=QueuedVoiceWorkflow([fragments]),
+        stt_model=QueuedSTTModel(["first"]),
+        tts_model=tts_model,
+        config=config,
+    )
+
+
+@pytest.mark.asyncio
+async def test_voicepipeline_limits_concurrent_tts_calls() -> None:
+    fragments = ["one", "two", "three", "four", "five"]
+    tts_model = _GatedTTS()
+    pipeline = _gated_pipeline(fragments, tts_model, max_concurrent_tts_calls=2)
+    result = await pipeline.run(AudioInput(buffer=np.zeros(2, dtype=np.int16)))
+
+    events, _ = await asyncio.wait_for(extract_events(result), timeout=5)
+
+    assert tts_model.peak_active == 2
+    assert tts_model.texts == fragments
+    assert events == ["turn_started", *["audio"] * 5, "turn_ended", "session_ended"]
+
+
+@pytest.mark.parametrize("setting", ["max_concurrent_tts_calls"])
+def test_streamed_audio_result_rejects_synthesis_limits_below_one(setting: str) -> None:
+    with pytest.raises(UserError, match=setting):
+        StreamedAudioResult(
+            ZeroPcmTTSModel(), TTSModelSettings(**{setting: 0}), VoicePipelineConfig()
+        )

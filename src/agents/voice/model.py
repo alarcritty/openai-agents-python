@@ -87,6 +87,11 @@ class TTSModelSettings:
     speed: float | None = None
     """The speed with which the TTS model will read the text. Between 0.25 and 4.0."""
 
+    max_concurrent_tts_calls: int | None = None
+    """
+    The maximum number of TTS model calls that can run at the same time. Unlimited by default.
+    """
+
 
 class TTSModel(abc.ABC):
     """A text-to-speech model that can convert text into audio output."""
