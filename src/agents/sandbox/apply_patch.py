@@ -73,12 +73,12 @@ class WorkspaceEditor:
     ) -> ApplyPatchResult:
         format_impl = _resolve_patch_format(patch_format)
         relative_path, display_path = self._resolve_path(operation.path)
-        destination = self._session.normalize_path(relative_path)
-
         if operation.type == "delete_file":
-            await self._ensure_exists(destination, display_path=display_path)
-            await self._session.rm(destination, user=self._user)
+            await self._ensure_exists(relative_path, display_path=display_path)
+            await self._session.rm(relative_path, user=self._user)
             return ApplyPatchResult(output=f"Deleted {display_path}")
+
+        destination = self._session.normalize_path(relative_path)
 
         if operation.diff is None:
             raise ApplyPatchDiffError(

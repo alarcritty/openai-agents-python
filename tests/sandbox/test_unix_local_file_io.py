@@ -322,6 +322,22 @@ async def test_rm_as_user_checks_and_removes_the_symlink(
     assert (workspace / "file").read_bytes() == b"kept"
 
 
+async def test_apply_patch_delete_file_removes_a_symlink_and_keeps_its_target(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "target.txt"
+    target.write_text("kept\n")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+
+    await WorkspaceEditor(_session(tmp_path)).apply_operation(
+        ApplyPatchOperation(type="delete_file", path="link.txt")
+    )
+
+    assert not link.is_symlink()
+    assert target.read_text() == "kept\n"
+
+
 async def test_root_replacement_cannot_reauthorize_an_outside_directory(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     root.mkdir()
