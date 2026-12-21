@@ -25,6 +25,7 @@ from agents.sandbox.manifest import Manifest, SandboxPathGrant
 from agents.sandbox.runtime_session_manager import SandboxRuntimeSessionManager
 from agents.sandbox.sandbox_agent import SandboxAgent
 from agents.sandbox.snapshot import NoopSnapshot
+from agents.sandbox.types import ExecResult
 
 if TYPE_CHECKING or sys.platform != "win32":
     from agents.sandbox.sandboxes._unix_local_file_ops import _FileOps
@@ -295,6 +296,30 @@ async def test_rm_keeps_a_backslash_in_a_relative_name(tmp_path: Path) -> None:
 
     assert not (tmp_path / "real\\f").exists()
     assert (tmp_path / "real" / "f").read_bytes() == b"kept"
+
+
+async def test_rm_as_user_checks_and_removes_the_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    (workspace / "file").write_bytes(b"kept")
+    link = workspace / "link"
+    link.symlink_to(workspace / "file")
+    session = _session(workspace)
+    checked: list[str] = []
+
+    async def exec_as_user(*command: str, **kwargs: object) -> ExecResult:
+        checked.append(command[4])
+        return ExecResult(stdout=b"", stderr=b"", exit_code=0)
+
+    monkeypatch.setattr(session, "exec", exec_as_user)
+
+    await session.rm(Path("link"), user="sandbox-user")
+
+    assert checked == [str(link)]
+    assert not link.is_symlink()
+    assert (workspace / "file").read_bytes() == b"kept"
 
 
 async def test_root_replacement_cannot_reauthorize_an_outside_directory(tmp_path: Path) -> None:

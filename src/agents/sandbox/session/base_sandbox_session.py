@@ -840,6 +840,11 @@ class BaseSandboxSession(abc.ABC):
     async def _validate_path_access(self, path: Path | str, *, for_write: bool = False) -> Path:
         return self.normalize_path(path, for_write=for_write)
 
+    async def _validate_entry_path_access(
+        self, path: Path | str, *, for_write: bool = False
+    ) -> Path:
+        return await self._validate_path_access(path, for_write=for_write)
+
     async def _validate_remote_path_access(
         self,
         path: Path | str,
@@ -1144,7 +1149,7 @@ class BaseSandboxSession(abc.ABC):
         recursive: bool = False,
         user: str | User | None = None,
     ) -> Path:
-        workspace_path = await self._validate_path_access(path, for_write=True)
+        workspace_path = await self._validate_entry_path_access(path, for_write=True)
         recursive_flag = "1" if recursive else "0"
         path_arg = sandbox_path_str(workspace_path)
         cmd = ("sh", "-c", _RM_ACCESS_CHECK_SCRIPT, "sh", path_arg, recursive_flag)

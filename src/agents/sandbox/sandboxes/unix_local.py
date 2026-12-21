@@ -1505,6 +1505,11 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                 rel=Path(path).as_posix(), reason="escape_root", cause=error
             ) from error
 
+    async def _validate_entry_path_access(
+        self, path: Path | str, *, for_write: bool = False
+    ) -> Path:
+        return self._normalize_entry_path(Path(path), for_write=for_write)
+
     async def _write_new_file(
         self,
         path: Path,
