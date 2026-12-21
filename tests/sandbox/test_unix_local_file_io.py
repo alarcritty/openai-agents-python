@@ -136,7 +136,8 @@ async def test_parent_swap_after_validation_cannot_access_outside(
         else:
             (root / "target").write_bytes(b"original content")
     session = _session(workspace)
-    boundary = "_normalize_entry_path" if operation in {"mv", "same_file"} else "normalize_path"
+    entry_operations = {"rm", "rmtree", "mv", "same_file"}
+    boundary = "_normalize_entry_path" if operation in entry_operations else "normalize_path"
     normalize = getattr(session, boundary)
     swapped = False
 
@@ -200,7 +201,8 @@ async def test_leaf_swap_does_not_follow_new_symlink(
         else:
             path.write_bytes(b"original content")
     session = _session(workspace)
-    boundary = "_normalize_entry_path" if operation in {"mv", "same_file"} else "normalize_path"
+    entry_operations = {"rm", "rmtree", "mv", "same_file"}
+    boundary = "_normalize_entry_path" if operation in entry_operations else "normalize_path"
     normalize = getattr(session, boundary)
     swapped = False
 
@@ -260,8 +262,39 @@ async def test_safe_symlinks_grants_and_listing_paths_remain_supported(tmp_path:
     listed = await session.ls(Path("internal/nested"))
     assert [entry.path for entry in listed] == [str(workspace / "real/nested/file")]
     await session.rm(Path("internal"), recursive=True)
-    assert not (workspace / "real").exists()
+    assert not (workspace / "internal").is_symlink()
+    assert (workspace / "real/nested/file").read_bytes() == b"bytes\x00\xff"
     assert (allowed / "file").read_bytes() == b"allowed"
+
+
+@pytest.mark.parametrize("target", ["file", "directory", "missing", "outside"])
+async def test_rm_removes_a_symlink_and_keeps_its_target(tmp_path: Path, target: str) -> None:
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    (workspace / "directory").mkdir(parents=True)
+    outside.mkdir()
+    kept = [workspace / "file", workspace / "directory" / "file", outside / "file"]
+    for path in kept:
+        path.write_bytes(b"kept")
+    link = workspace / "link"
+    link.symlink_to(outside if target == "outside" else workspace / target)
+    session = _session(workspace)
+
+    await session.rm(Path("link"), recursive=target in {"directory", "outside"})
+
+    assert not link.is_symlink()
+    assert [path.read_bytes() for path in kept] == [b"kept"] * 3
+
+
+async def test_rm_keeps_a_backslash_in_a_relative_name(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "f").write_bytes(b"kept")
+    (tmp_path / "real\\f").write_bytes(b"removed")
+
+    await _session(tmp_path).rm("real\\f")
+
+    assert not (tmp_path / "real\\f").exists()
+    assert (tmp_path / "real" / "f").read_bytes() == b"kept"
 
 
 async def test_root_replacement_cannot_reauthorize_an_outside_directory(tmp_path: Path) -> None:

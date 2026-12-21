@@ -38,6 +38,7 @@ from ..errors import (
     ExecNonZeroError,
     ExecTimeoutError,
     ExecTransportError,
+    InvalidManifestPathError,
     PtySessionNotFoundError,
     WorkspaceArchiveReadError,
     WorkspaceArchiveWriteError,
@@ -1340,7 +1341,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         if user is not None:
             normalized = await self._check_rm_with_exec(path, recursive=recursive, user=user)
         else:
-            normalized = self.normalize_path(path, for_write=True)
+            normalized = self._normalize_entry_path(Path(path), for_write=True)
         try:
             if recursive:
                 await run_blocking_workspace_io(partial(self._files.rm, normalized, recursive=True))
@@ -1495,7 +1496,14 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         if not lexical.is_absolute():
             lexical = self._workspace_path_policy().absolute_workspace_path(path)
         resolved = lexical.parent.resolve(strict=False) / lexical.name
-        return self._files.authorize(resolved, for_write=for_write)
+        try:
+            return self._files.authorize(resolved, for_write=for_write)
+        except InvalidManifestPathError as error:
+            if Path(path).is_absolute():
+                raise
+            raise InvalidManifestPathError(
+                rel=Path(path).as_posix(), reason="escape_root", cause=error
+            ) from error
 
     async def _write_new_file(
         self,
