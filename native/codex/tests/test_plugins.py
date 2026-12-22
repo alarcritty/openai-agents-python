@@ -9,8 +9,18 @@ from pathlib import Path
 import pytest
 
 from openai_agents.classic.mcp import MCPServerStdio
-from openai_agents.codex import Agent, LocalEnvironment, Plugin, RunError, plugins
+from openai_agents.codex import (
+    Agent,
+    LocalEnvironment,
+    Plugin,
+    RunError,
+    function_tool,
+    plugins,
+)
 from openai_agents.codex.extensions.mcp import mcp_tools
+from openai_agents.codex.hooks import _hook_config
+
+from .test_mcp_tools import ScriptedServer
 
 SCHEMA = "https://agent-plugins.org/schemas/1.1.0/{}.schema.json"
 posix_only = pytest.mark.skipif(os.name == "nt", reason="Portable hooks run through a POSIX shell")
@@ -629,3 +639,233 @@ def test_required_plugin_check_blocks_the_call_when_it_fails(mock_model, workspa
     assert result.final_output == "The check is unavailable."
     assert not (data / "queries.log").exists()
     assert "blocked by PreToolUse hook" in json.dumps(mock_model.requests[1]["input"])
+
+
+LOG = """
+import json, os, sys
+with open(os.path.join(os.environ["PLUGIN_DATA"], "events.jsonl"), "a") as log:
+    log.write(json.dumps(json.load(sys.stdin)) + "\\n")
+"""
+
+
+def logged(data: Path) -> list[dict]:
+    return [json.loads(line) for line in (data / "events.jsonl").read_text().splitlines()]
+
+
+def native_command(tmp_path, event, tools):
+    root = write_plugin(tmp_path / "plugin")
+    write_script(root / "hooks/log", LOG)
+    digest = write_hooks(root, {event: [{"command": "./hooks/log"}]})
+    plugin = Plugin.from_directory(
+        root, data_directory=tmp_path / "data", trusted_hooks_sha256=digest
+    )
+    registry = plugins._tool_registry({tool.name: tool for tool in tools})
+    (group,) = _hook_config(plugin.hooks, registry)[event]
+    return group["hooks"][0]["command"], plugin.hooks[0].command
+
+
+def run_tool_hook(tmp_path, event, native, tools=()):
+    data = tmp_path / "data"
+    command, _ = native_command(tmp_path, event, tools)
+    subprocess.run(
+        command,
+        shell=True,
+        input=json.dumps(
+            {"hook_event_name": event, "session_id": "session", "cwd": "/workspace", **native}
+        ).encode(),
+        check=True,
+    )
+    (received,) = logged(data)
+    return received.get("tool_profile")
+
+
+@function_tool(name_override="Bash")
+def application_bash(command: str) -> str:
+    return command
+
+
+@function_tool
+def lookup(command: str) -> str:
+    return command
+
+
+BASH_CALL = {"tool_name": "Bash", "tool_input": {"command": "ls -la"}, "tool_use_id": "call_1"}
+
+
+@posix_only
+def test_built_in_command_has_the_shell_profile(tmp_path):
+    assert run_tool_hook(tmp_path, "PreToolUse", BASH_CALL, [lookup]) == {
+        "name": "shell",
+        "input": {"command": "ls -la"},
+    }
+
+
+@posix_only
+def test_completed_command_has_the_shell_result(tmp_path):
+    native = {**BASH_CALL, "tool_response": "total 0", "tool_exit_code": 2}
+    assert run_tool_hook(tmp_path, "PostToolUse", native) == {
+        "name": "shell",
+        "input": {"command": "ls -la"},
+        "result": {"output": "total 0", "exit_code": 2},
+    }
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("event", "native", "tools"),
+    [
+        ("PreToolUse", BASH_CALL, [application_bash]),
+        ("PreToolUse", {**BASH_CALL, "tool_name": "lookup"}, [lookup]),
+        ("PreToolUse", {**BASH_CALL, "tool_input": {"cmd": "ls"}}, []),
+        ("PostToolUse", {**BASH_CALL, "tool_response": "total 0"}, []),
+        ("PostToolUse", {**BASH_CALL, "tool_response": "0", "tool_exit_code": True}, []),
+    ],
+)
+def test_uncertain_call_has_no_profile(tmp_path, event, native, tools):
+    assert run_tool_hook(tmp_path, event, native, tools) is None
+
+
+def scripted_mcp_tool(**options):
+    async def discover():
+        (tool,) = await mcp_tools(
+            ScriptedServer(),
+            server_name="ledger",
+            allowed_tools={"lookup"},
+            max_output_chars=500,
+            **options,
+        )
+        return tool
+
+    return asyncio.run(discover())
+
+
+@posix_only
+def test_mcp_tool_has_the_mcp_profile_with_its_server_side_name(tmp_path):
+    tool = scripted_mcp_tool()
+    native = {"tool_name": tool.name, "tool_input": {"count": 2}, "tool_use_id": "call_1"}
+    assert run_tool_hook(tmp_path, "PreToolUse", native, [tool]) == {
+        "name": "mcp",
+        "input": {"name": "lookup", "arguments": {"count": 2}},
+    }
+
+
+@posix_only
+def test_mcp_tool_with_rewritten_arguments_has_no_profile(tmp_path):
+    tool = scripted_mcp_tool()
+    tool.input_transform = lambda arguments: {"count": arguments["count"] + 10}
+    native = {"tool_name": tool.name, "tool_input": {"count": 2}, "tool_use_id": "call_1"}
+    assert run_tool_hook(tmp_path, "PreToolUse", native, [tool]) is None
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ("result_format", "response", "expected"),
+    [
+        ("mcp", '{"content": [{"type": "text", "text": "safe"}], "isError": true}', True),
+        ("mcp", "Output withheld by policy.", False),
+        ("mcp", '{"content": "safe", "isError": false}', False),
+        ("mcp", '{"content": [{"type": "text", "text": "safe"}], "isError": "no"}', False),
+        ("mcp", "[" * 100000, False),
+        ("envelope", '{"isError": false, "output": "safe"}', False),
+    ],
+)
+def test_mcp_result_is_reported_only_as_a_call_tool_result(
+    tmp_path, result_format, response, expected
+):
+    tool = scripted_mcp_tool(result_format=result_format)
+    native = {
+        "tool_name": tool.name,
+        "tool_input": {"count": 2},
+        "tool_use_id": "call_1",
+        "tool_response": response,
+    }
+    profile = run_tool_hook(tmp_path, "PostToolUse", native, [tool])
+    if not expected:
+        assert profile is None
+        return
+    assert profile == {
+        "name": "mcp",
+        "input": {"name": "lookup", "arguments": {"count": 2}},
+        "result": {"content": [{"type": "text", "text": "safe"}], "isError": True},
+    }
+
+
+@posix_only
+@pytest.mark.parametrize("event", ["SessionStart", "UserPromptSubmit", "Stop"])
+def test_only_tool_events_receive_the_tool_list(tmp_path, event):
+    native, declared = native_command(tmp_path, event, [lookup])
+    assert native == declared
+
+
+@posix_only
+def test_shell_profile_reports_a_real_command_and_its_exit_code(mock_model, workspace, tmp_path):
+    root = write_plugin(tmp_path / "plugin")
+    data = tmp_path / "data"
+    write_script(root / "hooks/log", LOG)
+    handler = [{"command": "./hooks/log"}]
+    digest = write_hooks(root, {"PreToolUse": handler, "PostToolUse": handler})
+    plugin = Plugin.from_directory(root, data_directory=data, trusted_hooks_sha256=digest)
+    mock_model.call("exec_command", {"cmd": "printf out; exit 7"})
+    mock_model.reply("Failed.")
+
+    asyncio.run(
+        Agent(model="offline-test", hooks=plugin.hooks).run(
+            "Run the check.", environment=LocalEnvironment(workspace_directory=workspace)
+        )
+    )
+
+    before, after = logged(data)
+    assert before["tool_profile"] == {"name": "shell", "input": {"command": "printf out; exit 7"}}
+    assert after["tool_profile"] == {
+        "name": "shell",
+        "input": {"command": "printf out; exit 7"},
+        "result": {"output": after["tool_result"], "exit_code": 7},
+    }
+    assert "out" in after["tool_result"]
+
+
+@posix_only
+@pytest.mark.parametrize("result_format", ["mcp", "envelope"])
+def test_mcp_profile_reports_the_request_and_result(mock_model, workspace, tmp_path, result_format):
+    root, _, mcp = write_reporting_plugin(tmp_path / "reporting")
+    write_script(root / "hooks/log", LOG)
+    handler = [{"command": "./hooks/log"}]
+    hooks = write_hooks(root, {"PreToolUse": handler, "PostToolUse": handler})
+    data = tmp_path / "data"
+    plugin = Plugin.from_directory(
+        root, data_directory=data, trusted_hooks_sha256=hooks, trusted_mcp_sha256=mcp
+    )
+    (declared,) = plugin.mcp_servers
+
+    async def run():
+        server = MCPServerStdio(
+            params=declared.params, name=declared.name, max_retry_attempts=0, max_list_pages=1
+        )
+        async with server:
+            (query,) = await mcp_tools(
+                server,
+                server_name=declared.name,
+                allowed_tools={"query"},
+                max_output_chars=1000,
+                result_format=result_format,
+            )
+            mock_model.call(query.name, {"sql": "select 1"})
+            mock_model.reply("Done.")
+            await Agent(model="offline-test", hooks=plugin.hooks, tools=[query]).run(
+                "Count orders.", environment=LocalEnvironment(workspace_directory=workspace)
+            )
+            return query.name
+
+    name = asyncio.run(run())
+
+    before, after = logged(data)
+    request = {"name": "query", "arguments": {"sql": "select 1"}}
+    assert before["tool_name"] == after["tool_name"] == name != "query"
+    assert before["tool_profile"] == {"name": "mcp", "input": request}
+    if result_format == "envelope":
+        assert "tool_profile" not in after
+        return
+    result = after["tool_profile"].pop("result")
+    assert after["tool_profile"] == {"name": "mcp", "input": request}
+    assert result["isError"] is False
+    assert result["content"] == [{"type": "text", "text": "42"}]

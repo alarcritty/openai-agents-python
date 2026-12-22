@@ -12,7 +12,48 @@ _CONTEXT_EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse")
 _DECISIONS = {"PreToolUse": "deny", "UserPromptSubmit": "deny", "Stop": "continue"}
 
 
-def portable_input(event: str, hook: dict[str, Any]) -> dict[str, Any]:
+def call_tool_result(response: Any) -> dict[str, Any] | None:
+    result = json.loads(response) if isinstance(response, str) else response
+    if (
+        isinstance(result, dict)
+        and isinstance(result.get("content"), list)
+        and type(result.get("isError")) is bool
+    ):
+        return result
+    return None
+
+
+def tool_profile(event: str, hook: dict[str, Any], tools: dict[str, Any]) -> dict[str, Any] | None:
+    name, arguments = hook["tool_name"], hook["tool_input"]
+    if not isinstance(arguments, dict):
+        return None
+    request = tools["mcp"].get(name)
+    if request is not None:
+        profile = {"name": "mcp", "input": {"name": request, "arguments": arguments}}
+        if event == "PostToolUse":
+            try:
+                result = call_tool_result(hook["tool_response"])
+            except (ValueError, RecursionError):
+                result = None
+            if result is None:
+                return None
+            profile["result"] = result
+        return profile
+    command = arguments.get("command")
+    if name != tools["shell"] or not isinstance(command, str):
+        return None
+    profile = {"name": "shell", "input": {"command": command}}
+    if event == "PostToolUse":
+        output, exit_code = hook["tool_response"], hook.get("tool_exit_code")
+        if not isinstance(output, str) or type(exit_code) is not int:
+            return None
+        profile["result"] = {"output": output, "exit_code": exit_code}
+    return profile
+
+
+def portable_input(
+    event: str, hook: dict[str, Any], tools: dict[str, Any] | None = None
+) -> dict[str, Any]:
     payload = {"hook_event_name": event, "session_id": hook["session_id"], "cwd": hook["cwd"]}
     if event == "UserPromptSubmit":
         payload["prompt"] = hook["prompt"]
@@ -21,6 +62,9 @@ def portable_input(event: str, hook: dict[str, Any]) -> dict[str, Any]:
             payload[key] = hook[key]
         if event == "PostToolUse":
             payload["tool_result"] = hook["tool_response"]
+        profile = None if tools is None else tool_profile(event, hook, tools)
+        if profile is not None:
+            payload["tool_profile"] = profile
     elif event == "Stop":
         payload["continuation_active"] = hook["stop_hook_active"]
     return payload
@@ -49,7 +93,8 @@ def main() -> int:
     try:
         handler = json.loads(base64.b64decode(sys.argv[1]))
         event = handler["event"]
-        payload = portable_input(event, json.loads(sys.stdin.buffer.read()))
+        tools = json.loads(base64.b64decode(sys.argv[2])) if len(sys.argv) > 2 else None
+        payload = portable_input(event, json.loads(sys.stdin.buffer.read()), tools)
         command = handler["command"]
         executable = command if os.path.isabs(command) else shutil.which(command)
         if executable is None:

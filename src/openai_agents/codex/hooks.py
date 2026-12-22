@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -449,6 +450,14 @@ class _FileHook(Hook):
     trusted_sha256: str
 
 
+@dataclass(frozen=True, kw_only=True)
+class _PluginHook(_FileHook):
+    def native_command(self, tools: dict[str, Any] | None) -> str:
+        if tools is None or self.event not in ("PreToolUse", "PostToolUse"):
+            return self.command
+        return f"{self.command} {base64.b64encode(json.dumps(tools).encode()).decode()}"
+
+
 def _hook_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -513,7 +522,9 @@ def _mcp_hook_servers(hooks: list[Hook]) -> dict[str, Any] | None:
     }
 
 
-def _hook_config(hooks: list[Hook]) -> dict[str, list[dict[str, Any]]]:
+def _hook_config(
+    hooks: list[Hook], tools: dict[str, Any] | None = None
+) -> dict[str, list[dict[str, Any]]]:
     config: dict[str, list[dict[str, Any]]] = {}
     verified: set[tuple[Path, str]] = set()
     for index, hook in enumerate(hooks):
@@ -535,7 +546,8 @@ def _hook_config(hooks: list[Hook]) -> dict[str, list[dict[str, Any]]]:
                 },
             }
         else:
-            command = {"type": "command", "command": hook.command, "timeout": hook.timeout}
+            text = hook.native_command(tools) if isinstance(hook, _PluginHook) else hook.command
+            command = {"type": "command", "command": text, "timeout": hook.timeout}
         if hook.on_failure == "block":
             command["onFailure"] = "block"
         config.setdefault(hook.event, []).append({"matcher": hook.matcher, "hooks": [command]})

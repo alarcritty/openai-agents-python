@@ -42,6 +42,7 @@ from openai_agents.codex.events import (
 from openai_agents.codex.hooks import RunHooks, ToolInvocation, _hook_config, _mcp_hook_servers
 from openai_agents.codex.input_guardrail import UserInputGuardrail
 from openai_agents.codex.items import MessageItem, RunItem
+from openai_agents.codex.plugins import _tool_registry
 from openai_agents.codex.provider import (
     CallbackProvider,
     ChatGPTProvider,
@@ -1274,7 +1275,7 @@ def _prepare_session(
     params: dict[str, Any] = {
         "sdk_version": __version__,
         "approval_policy": policy,
-        "hooks": _hook_config(agent.hooks),
+        "hooks": _hook_config(agent.hooks, _tool_registry(functions)),
         "handoff_messages_only": agent.handoff_history == "messages",
         "guardian": agent.guardian,
         "subagents": agent.subagents,

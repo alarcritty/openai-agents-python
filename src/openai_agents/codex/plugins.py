@@ -14,7 +14,8 @@ from typing import Any, Literal, get_args
 from urllib.parse import urlsplit
 
 from openai_agents.codex.errors import RunError
-from openai_agents.codex.hooks import Hook, _FileHook, _hook_object, _read_hook_file
+from openai_agents.codex.hooks import Hook, _hook_object, _PluginHook, _read_hook_file
+from openai_agents.codex.tool import FunctionTool, _MCPHandler
 
 __all__ = ["Plugin", "PluginMCPServer", "SkippedPluginComponent"]
 
@@ -35,6 +36,7 @@ _Transport = Literal["stdio", "streamable-http", "sse"]
 _EVENTS: dict[str, _PortableEvent] = {event: event for event in get_args(_PortableEvent)}
 _TRANSPORTS: dict[str, _Transport] = {kind: kind for kind in get_args(_Transport)}
 _PLACEHOLDER = re.compile(r"\$\{(PLUGIN_ROOT|PLUGIN_DATA)\}")
+_SHELL_TOOL = "Bash"
 _ADAPTER = Path(__file__).with_name("_plugin_hook.py")
 
 
@@ -108,9 +110,15 @@ class Plugin:
 
         Hooks follow the rules of `Hook.from_file`. They run on the selected
         executor through this Python interpreter, so use a local environment.
-        Handlers receive no `tool_profile`. A handler failure is not a denial
-        unless `on_hook_failure="block"`, which applies to `PreToolUse`. Windows
-        hosts skip hooks.
+        A handler failure is not a denial unless `on_hook_failure="block"`,
+        which applies to `PreToolUse`. Windows hosts skip hooks.
+
+        Tool events carry a `tool_profile` only when the call is certain to
+        match one. Built-in commands get `shell`, unless an application tool
+        is named `Bash`, and after the call only when the exit code is known.
+        Tools from `mcp_tools` get `mcp`, unless an `input_transform` changes
+        their arguments, and after the call only with `result_format="mcp"`.
+        Other calls have no profile.
 
         Nothing starts an MCP server. Pass `PluginMCPServer.params` to the
         matching server class and choose tools with `mcp_tools`.
@@ -319,7 +327,7 @@ def _hooks(
             }
             encoded = base64.b64encode(json.dumps(handler_spec).encode()).decode()
             hooks.append(
-                _FileHook(
+                _PluginHook(
                     event=event,
                     command=shlex.join([sys.executable, "-I", str(_ADAPTER), encoded]),
                     on_failure=on_failure if event == "PreToolUse" else "continue",
@@ -328,6 +336,15 @@ def _hooks(
                 )
             )
     return hooks
+
+
+def _tool_registry(functions: dict[str, FunctionTool]) -> dict[str, Any]:
+    mcp = {}
+    for name, tool in functions.items():
+        binding = getattr(tool.handler, "__self__", None)
+        if isinstance(binding, _MCPHandler) and tool.input_transform is None:
+            mcp[name] = binding.tool
+    return {"mcp": mcp, "shell": None if _SHELL_TOOL in functions else _SHELL_TOOL}
 
 
 def _endpoint(url: Any) -> bool:
