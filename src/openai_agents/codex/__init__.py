@@ -52,6 +52,7 @@ from openai_agents.codex.items import (
 )
 from openai_agents.codex.model_input import ModelInput, ModelInputFilter
 from openai_agents.codex.output_guardrail import FinalOutputGuardrail
+from openai_agents.codex.plugins import Plugin, PluginMCPServer, SkippedPluginComponent
 from openai_agents.codex.provider import (
     CallbackProvider,
     ChatGPTProvider,
@@ -132,6 +133,8 @@ __all__ = [
     "ModelResponse",
     "PlanDelta",
     "PlanItem",
+    "Plugin",
+    "PluginMCPServer",
     "Reasoning",
     "ReasoningItem",
     "ReasoningSummaryDelta",
@@ -150,6 +153,7 @@ __all__ = [
     "Session",
     "SessionStorage",
     "Skill",
+    "SkippedPluginComponent",
     "SQLiteSessionStorage",
     "InMemorySessionStorage",
     "SessionNotFound",
